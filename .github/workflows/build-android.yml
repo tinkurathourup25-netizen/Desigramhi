@@ -1,0 +1,77 @@
+name: Build DESI AI Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Download Extract and Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Download Repository ZIP
+        run: |
+          curl -fL --retry 3 \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/zipball/${GITHUB_REF_NAME}" \
+            -o repository.zip
+
+      - name: Extract Repository and Source ZIP
+        shell: bash
+        run: |
+          mkdir -p /tmp/repository /tmp/source
+          unzip -q repository.zip -d /tmp/repository
+
+          SOURCE_ZIP=$(find /tmp/repository -name "DESI-AI-Source-Root.zip" -print -quit)
+
+          if [ -z "$SOURCE_ZIP" ]; then
+            echo "ERROR: DESI-AI-Source-Root.zip not found"
+            exit 1
+          fi
+
+          unzip -oq "$SOURCE_ZIP" -d /tmp/source
+
+          PUBSPEC=$(find /tmp/source -name pubspec.yaml -print -quit)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "ERROR: pubspec.yaml missing inside source ZIP"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PUBSPEC")
+          rsync -a --exclude='.github/' "$PROJECT_DIR"/ "$GITHUB_WORKSPACE"/
+
+          test -f pubspec.yaml
+          echo "Flutter source extracted successfully"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Flutter Packages
+        run: flutter pub get
+
+      - name: Build Android APK
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESI-AI-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
