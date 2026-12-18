@@ -1,0 +1,127 @@
+name: Build DESI AI Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_ZIP_NAME: DESI-AI-Source-Root.zip
+  APK_PATH: build/app/outputs/flutter-apk/app-release.apk
+
+jobs:
+  build:
+    name: Build DESI AI APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Extract Source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf /tmp/source
+          mkdir -p /tmp/source
+
+          SOURCE_ZIP=$(find "$GITHUB_WORKSPACE" \
+            -name "$SOURCE_ZIP_NAME" -not -path '*/.git/*' -print -quit)
+
+          if [ -z "$SOURCE_ZIP" ]; then
+            echo "::error::$SOURCE_ZIP_NAME not found in the repository"
+            exit 1
+          fi
+          echo "Using source archive: $SOURCE_ZIP"
+
+          unzip -oq "$SOURCE_ZIP" -d /tmp/source
+
+          PUBSPEC=$(find /tmp/source -name pubspec.yaml -print -quit)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml not found inside $SOURCE_ZIP_NAME"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PUBSPEC")
+          echo "Flutter project directory: $PROJECT_DIR"
+
+          tar -C "$PROJECT_DIR" \
+            --exclude='./.git' --exclude='./.github' \
+            -cf - . | tar -C "$GITHUB_WORKSPACE" -xf -
+
+          test -f pubspec.yaml
+          test -f lib/main.dart
+
+          PACKAGE_NAME=$(awk '/^name:/ {print $2; exit}' pubspec.yaml)
+          echo "Flutter package name: $PACKAGE_NAME"
+          echo "PACKAGE_NAME=$PACKAGE_NAME" >> "$GITHUB_ENV"
+
+          echo "Source extraction successful"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('pubspec.lock', 'pubspec.yaml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Generate Android Platform
+        run: |
+          set -euo pipefail
+          ARGS=(--platforms=android)
+          if [ -n "${PACKAGE_NAME:-}" ]; then
+            ARGS+=(--project-name="$PACKAGE_NAME")
+          fi
+          flutter create "${ARGS[@]}" .
+          test -f android/app/build.gradle || \
+          test -f android/app/build.gradle.kts
+          echo "Android platform generated successfully"
+
+      - name: Install Flutter Packages
+        run: flutter pub get
+
+      - name: Check Flutter Project
+        run: |
+          set -uo pipefail
+          if ! flutter analyze --no-pub; then
+            echo "::warning::flutter analyze reported issues; continuing with the release build"
+          fi
+
+      - name: Build Android APK
+        run: flutter build apk --release
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+          test -s "$APK_PATH"
+          ls -lh "$APK_PATH"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESI-AI-APK
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
