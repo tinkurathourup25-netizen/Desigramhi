@@ -1,0 +1,209 @@
+name: Build DESI AI Android APK
+
+on:
+ workflow_dispatch:
+ push:
+ branches: [main, master]
+
+permissions:
+ contents: read
+
+concurrency:
+ group: desi-ai-apk-${{ github.ref }}
+ cancel-in-progress: true
+
+env:
+ FLUTTER_VERSION: "3.50.2"
+ PROJECT_NAME: "desi_ai"
+ APP_ORG: "com.desiai"
+
+jobs:
+ build:
+ name: Build DESI AI APK
+ runs-on: ubuntu-latest
+ timeout-minutes: 45
+
+ steps:
+ # This repo uses the SHA-256 object format, and actions/checkout@v4 cannot
+ # fetch it ("couldn't find remote ref <64-char-id>"). git clone works.
+ - name: Checkout source code
+ shell: bash
+ run: |
+ set -euo pipefail
+ git clone --quiet --depth 1 --branch "$GITHUB_REF_NAME" \
+ "https://github.com/$GITHUB_REPOSITORY.git".
+ echo "Checked out $(git rev-parse HEAD)"
+ ls -1
+
+ - name: Unpack project and find entrypoint
+ shell: bash
+ run: |
+ set -euo pipefail
+ shopt -s nullglob
+
+ for z in *.zip; do
+ listing="$(unzip -Z1 "$z" 2>/dev/null || true)"
+ if grep -q 'pubspec\.yaml' <<<"$listing"; then
+ echo "Extracting $z"
+ unzip -oq "$z" -d app
+ else
+ echo "Skipping $z (no pubspec.yaml inside)"
+ fi
+ done
+
+ mapfile -t PUBS < <(find. -name pubspec.yaml \
+ -not -path './.git/*' -not -path '*/build/*' -not -path '*/.dart_tool/*' \
+ -not -path '*/ios/*' -not -path '*/macos/*' -print | sort)
+
+ if (( ${#PUBS[@]} == 0 )); then
+ echo "::error::No pubspec.yaml found. Upload the Flutter project files or a zip containing them."
+ ls -la
+ exit 1
+ fi
+ echo "Found:"; printf ' %s\n' "${PUBS[@]}"
+
+ PROJECT_DIR=""
+ for p in "${PUBS[@]}"; do
+ d="$(dirname "$p")"
+ [[ -d "$d/android" ]] || continue
+ if grep -rqE '^[[:space:]]*(void|Future<void>)[[:space:]]+main[[:space:]]*\(' "$d/lib" 2>/dev/null; then
+ PROJECT_DIR="$d"; break
+ fi
+ [[ -z "$PROJECT_DIR" ]] && PROJECT_DIR="$d"
+ done
+ if [[ -z "$PROJECT_DIR" ]]; then
+ for p in "${PUBS[@]}"; do
+ d="$(dirname "$p")"
+ if grep -rqE '^[[:space:]]*(void|Future<void>)[[:space:]]+main[[:space:]]*\(' "$d/lib" 2>/dev/null; then
+ PROJECT_DIR="$d"; break
+ fi
+ done
+ fi
+ [[ -n "$PROJECT_DIR" ]] || { echo "::error::No project with a lib/ main() found."; exit 1; }
+
+ if [[ -f "$PROJECT_DIR/lib/main.dart" ]]; then
+ TARGET="lib/main.dart"
+ else
+ TARGET="$(grep -rlE '^[[:space:]]*(void|Future<void>)[[:space:]]+main[[:space:]]*\(' \
+ --include='*.dart' "$PROJECT_DIR/lib" 2>/dev/null | sort | head -n1 || true)"
+ TARGET="${TARGET#"$PROJECT_DIR"/}"
+ fi
+ [[ -n "${TARGET:-}" ]] || { echo "::error::No Dart entrypoint with main()."; exit 1; }
+
+ echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+ echo "TARGET=$TARGET" >> "$GITHUB_ENV"
+ echo "Project: $PROJECT_DIR / entrypoint: $TARGET"
+
+ - name: Set up Java 17
+ uses: actions/setup-java@v4
+ with:
+ distribution: temurin
+ java-version: '17'
+ cache: gradle
+
+ - name: Set up Flutter
+ uses: subosito/flutter-action@v2
+ with:
+ flutter-version: ${{ env.FLUTTER_VERSION }}
+ channel: stable
+ cache: true
+
+ - name: Generate Android platform (only if missing)
+ shell: bash
+ working-directory: ${{ env.PROJECT_DIR }}
+ run: |
+ set -euo pipefail
+ flutter config --no-analytics >/dev/null 2>&1 || true
+ dart --disable-analytics >/dev/null 2>&1 || true
+
+ if [[ -d android ]]; then
+ echo "android/ already present - not regenerating."
+ exit 0
+ fi
+
+ # flutter create takes the package name from the folder name; a folder
+ # called e.g. "app" or a repo name with capitals is not a valid Dart
+ # package name. --project-name fixes that. pubspec.yaml is restored
+ # afterwards so the generated one never replaces yours.
+ cp pubspec.yaml /tmp/pubspec.bak
+ flutter create --platforms=android --org "$APP_ORG" --project-name "$PROJECT_NAME".
+ cp /tmp/pubspec.bak pubspec.yaml
+
+ test -f android/app/src/main/AndroidManifest.xml || {
+ echo "::error::flutter create did not produce android/app/src/main/AndroidManifest.xml"
+ exit 1
+ }
+
+ - name: Add microphone permission
+ shell: bash
+ working-directory: ${{ env.PROJECT_DIR }}
+ run: |
+ set -euo pipefail
+ M=android/app/src/main/AndroidManifest.xml
+ if grep -q 'android.permission.RECORD_AUDIO' "$M"; then
+ echo "RECORD_AUDIO already declared."
+ else
+ sed -i '/<manifest/a\ <uses-permission android:name="android.permission.RECORD_AUDIO" />' "$M"
+ echo "Added RECORD_AUDIO."
+ fi
+ grep -n 'uses-permission' "$M"
+
+ - name: Install dependencies
+ shell: bash
+ working-directory: ${{ env.PROJECT_DIR }}
+ run: |
+ set -euo pipefail
+ n=1
+ until flutter pub get; do
+ if (( n >= 3 )); then
+ echo "::error::flutter pub get failed after 3 attempts."
+ exit 1
+ fi
+ echo "::warning::pub get failed (attempt $n), retrying in 15s"
+ sleep 15
+ n=$(( n + 1 ))
+ done
+
+ - name: Analyze (report only, never fails the build)
+ shell: bash
+ working-directory: ${{ env.PROJECT_DIR }}
+ run: flutter analyze || true
+
+ - name: Build release APK
+ shell: bash
+ working-directory: ${{ env.PROJECT_DIR }}
+ run: |
+ set -euo pipefail
+
+ build() {
+ flutter build apk --release --target "$TARGET" \
+ --dart-define=APPWRITE_ENDPOINT=https://sgp.cloud.appwrite.io/v1 \
+ --dart-define=APPWRITE_PROJECT_ID=desi-ai \
+ --dart-define=APPWRITE_FUNCTION_ID=desi-ai-proxy
+ }
+
+ if build; then
+ echo "Build succeeded."
+ exit 0
+ fi
+ echo "::warning::First attempt failed. flutter clean + retry once."
+ flutter clean || true
+ flutter pub get || true
+ build
+
+ - name: Verify APK
+ shell: bash
+ working-directory: ${{ env.PROJECT_DIR }}
+ run: |
+ set -euo pipefail
+ APK=build/app/outputs/flutter-apk/app-release.apk
+ [[ -f "$APK" ]] || { echo "::error::$APK missing"; find build -name '*.apk' 2>/dev/null | head; exit 1; }
+ ls -lh "$APK"
+
+ - name: Upload APK
+ uses: actions/upload-artifact@v4
+ with:
+ name: DESI-AI-Android-APK
+ path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+ if-no-files-found: error
+ retention-days: 14
