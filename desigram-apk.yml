@@ -1,0 +1,201 @@
+name: Desigram APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: "3.50.2"
+  JAVA_VERSION: "17"
+  # Defaults below are only used when the repo has no matching Variable/Secret.
+  AGORA_APP_ID: ${{ vars.AGORA_APP_ID }}
+  APPWRITE_ENDPOINT: ${{ vars.APPWRITE_ENDPOINT }}
+  APPWRITE_PROJECT_ID: ${{ vars.APPWRITE_PROJECT_ID }}
+  APPWRITE_DATABASE_ID: ${{ vars.APPWRITE_DATABASE_ID }}
+  APPWRITE_BUCKET_ID: ${{ vars.APPWRITE_BUCKET_ID }}
+  AI_PROXY_FUNCTION_ID: ${{ vars.AI_PROXY_FUNCTION_ID }}
+  AGORA_TOKEN_FUNCTION_ID: ${{ vars.AGORA_TOKEN_FUNCTION_ID }}
+
+jobs:
+  build:
+    name: Build Desigram Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Flutter project and entrypoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # 1) Unpack every zip in the repo root that actually contains a Flutter project.
+          for z in *.zip; do
+            listing="$(unzip -Z1 "$z" 2>/dev/null || true)"
+            if grep -q 'pubspec\.yaml' <<<"$listing"; then
+              echo "Extracting $z"
+              unzip -oq "$z" -d extracted
+            else
+              echo "Skipping $z (no pubspec.yaml inside)"
+            fi
+          done
+
+          # 2) Collect every pubspec.yaml outside .git / build / .dart_tool.
+          mapfile -t PUBS < <(find . -name pubspec.yaml \
+            -not -path './.git/*' -not -path '*/build/*' -not -path '*/.dart_tool/*' \
+            -not -path '*/ios/*' -not -path '*/macos/*' -print | sort)
+
+          if (( ${#PUBS[@]} == 0 )); then
+            echo "::error::No pubspec.yaml found. Add the Flutter project (or a zip containing it) to the repository."
+            find . -maxdepth 2 -not -path './.git*' -print | head -50
+            exit 1
+          fi
+
+          echo "Found pubspec files:"; printf '  %s\n' "${PUBS[@]}"
+
+          # 3) Prefer the project that has android/ AND a lib/*.dart with a main() function.
+          PROJECT_DIR=""
+          for p in "${PUBS[@]}"; do
+            d="$(dirname "$p")"
+            [[ -d "$d/android" ]] || continue
+            if grep -rqE '^[[:space:]]*(void|Future<void>)[[:space:]]+main[[:space:]]*\(' "$d/lib" 2>/dev/null; then
+              PROJECT_DIR="$d"; break
+            fi
+            [[ -z "$PROJECT_DIR" ]] && PROJECT_DIR="$d"
+          done
+
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo "::error::No pubspec.yaml next to an android/ folder. A Flutter Android project needs android/."
+            exit 1
+          fi
+
+          # 4) Pick the Dart entrypoint: lib/main.dart, else the first file that defines main().
+          if [[ -f "$PROJECT_DIR/lib/main.dart" ]]; then
+            TARGET="lib/main.dart"
+          else
+            TARGET="$(grep -rlE '^[[:space:]]*(void|Future<void>)[[:space:]]+main[[:space:]]*\(' \
+              --include='*.dart' "$PROJECT_DIR/lib" 2>/dev/null | sort | head -n1 || true)"
+            TARGET="${TARGET#"$PROJECT_DIR"/}"
+          fi
+
+          if [[ -z "${TARGET:-}" ]]; then
+            echo "::error::No Dart entrypoint with main() found under $PROJECT_DIR/lib."
+            ls -R "$PROJECT_DIR/lib" | head -50
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "TARGET=$TARGET"           >> "$GITHUB_ENV"
+          echo "Using project: $PROJECT_DIR"
+          echo "Using entrypoint: $TARGET"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Prepare Flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter --version
+          flutter config --no-analytics >/dev/null 2>&1 || true
+          dart --disable-analytics >/dev/null 2>&1 || true
+          flutter precache --android || true
+
+      - name: Install dependencies
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          n=1
+          until flutter pub get; do
+            if (( n >= 3 )); then
+              echo "::error::flutter pub get failed after 3 attempts (check network / pubspec constraints)."
+              exit 1
+            fi
+            echo "::warning::flutter pub get failed (attempt $n), retrying in 15s"
+            sleep 15
+            n=$(( n + 1 ))
+          done
+
+      - name: Build release APK
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+
+          AGORA_APP_ID="${AGORA_APP_ID:-88909efec6c641e3b914a5a23d07173f}"
+          APPWRITE_ENDPOINT="${APPWRITE_ENDPOINT:-https://fra.cloud.appwrite.io/v1}"
+          APPWRITE_PROJECT_ID="${APPWRITE_PROJECT_ID:-6b0d56180010c4b7ac87}"
+          APPWRITE_DATABASE_ID="${APPWRITE_DATABASE_ID:-6b0d61420016465acf07}"
+          APPWRITE_BUCKET_ID="${APPWRITE_BUCKET_ID:-6b0dd6d500130633e845}"
+          AI_PROXY_FUNCTION_ID="${AI_PROXY_FUNCTION_ID:-6b1faece00226a6affbc}"
+          AGORA_TOKEN_FUNCTION_ID="${AGORA_TOKEN_FUNCTION_ID:-Functionagora}"
+
+          build() {
+            flutter build apk --release --target "$TARGET" \
+              --dart-define=AGORA_APP_ID="$AGORA_APP_ID" \
+              --dart-define=AGORA_TOKEN_FUNCTION_ID="$AGORA_TOKEN_FUNCTION_ID" \
+              --dart-define=AI_PROXY_FUNCTION_ID="$AI_PROXY_FUNCTION_ID" \
+              --dart-define=APPWRITE_ENDPOINT="$APPWRITE_ENDPOINT" \
+              --dart-define=APPWRITE_PROJECT_ID="$APPWRITE_PROJECT_ID" \
+              --dart-define=APPWRITE_DATABASE_ID="$APPWRITE_DATABASE_ID" \
+              --dart-define=APPWRITE_BUCKET_ID="$APPWRITE_BUCKET_ID"
+          }
+
+          if build; then
+            echo "Build succeeded on first attempt."
+            exit 0
+          fi
+
+          # Second attempt clears Gradle/Dart caches, which is what most transient
+          # failures (stale daemon, half-downloaded artifact, OOM) need.
+          echo "::warning::First build attempt failed. Running flutter clean and retrying once."
+          flutter clean || true
+          flutter pub get || true
+          build
+
+      - name: Verify APK exists
+        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          if [[ ! -f "$APK" ]]; then
+            echo "::error::$APK was not produced. Full output of the build folder:"
+            find build/app/outputs -name '*.apk' -o -name '*.aab' 2>/dev/null | head -20
+            exit 1
+          fi
+          ls -lh "$APK"
+          echo "APK size: $(du -h "$APK" | cut -f1)"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Desigram-Release-APK
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
