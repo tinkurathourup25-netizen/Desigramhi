@@ -1,134 +1,97 @@
-name: Desi AI Android APK Build
+name: Build DESI AI Android APK
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
-    paths:
-      - "**"
-      - ".github/workflows/build-android.yml"
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build Desi AI APK
+    name: Build DESI AI APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
+      - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Set up Flutter
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Find and prepare Desi AI source
+      - name: Check DESI AI source files
         shell: bash
         run: |
           set -euo pipefail
-
-          mkdir -p "$RUNNER_TEMP/desiai-source"
-
-          if [ -f "pubspec.yaml" ]; then
-            echo "Flutter project found in repository root."
-            cp -a . "$RUNNER_TEMP/desiai-source/"
-          else
-            mapfile -t ZIP_FILES < <(
-              find . -maxdepth 2 -type f -iname "*.zip" \
-                ! -path "./.git/*"
-            )
-
-            if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
-              echo "::error::Upload exactly one Desi AI Flutter source ZIP, or put pubspec.yaml in the repository root."
-              exit 1
-            fi
-
-            echo "Extracting: ${ZIP_FILES[0]}"
-            unzip -q "${ZIP_FILES[0]}" -d "$RUNNER_TEMP/desiai-source"
-          fi
-
-          mapfile -t PROJECTS < <(
-            find "$RUNNER_TEMP/desiai-source" \
-              -maxdepth 5 -type f -name pubspec.yaml \
-              -not -path "*/.dart_tool/*" \
-              -printf '%h\n'
-          )
-
-          if [ "${#PROJECTS[@]}" -ne 1 ]; then
-            echo "::error::Could not identify exactly one Flutter project."
+          test -f pubspec.yaml || {
+            echo "::error::pubspec.yaml missing"
             exit 1
-          fi
-
-          PROJECT="${PROJECTS[0]}"
-
-          if [ ! -f "$PROJECT/lib/main.dart" ]; then
-            echo "::error::Flutter source is missing lib/main.dart."
+          }
+          test -f lib/main.dart || {
+            echo "::error::lib/main.dart missing"
             exit 1
-          fi
+          }
+          test -f lib/appwrite_config.dart || {
+            echo "::error::appwrite_config.dart missing"
+            exit 1
+          }
 
-          mkdir -p "$GITHUB_WORKSPACE/app"
-          cp -a "$PROJECT"/. "$GITHUB_WORKSPACE/app/"
-
-          echo "APP_DIR=$GITHUB_WORKSPACE/app" >> "$GITHUB_ENV"
-
-      - name: Check Flutter project
-        working-directory: app
+      - name: Generate Android project
         run: |
-          flutter --version
-          flutter doctor -v
-          flutter pub get
+          flutter create \
+            --platforms=android \
+            --org com.desiai \
+            --project-name desi_ai .
 
-      - name: Prepare Android platform
-        working-directory: app
+      - name: Add Android permissions
         shell: bash
         run: |
           set -euo pipefail
+          FILE="android/app/src/main/AndroidManifest.xml"
 
-          if [ ! -d android ]; then
-            flutter create \
-              --platforms=android \
-              --org com.desiai \
-              --project-name desi_ai .
-          fi
+          test -f "$FILE"
 
-          if [ ! -f android/gradlew ]; then
-            echo "::error::Android Gradle wrapper is missing."
-            exit 1
-          fi
+          grep -q 'android.permission.INTERNET' "$FILE" || \
+            sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />' "$FILE"
 
-          chmod +x android/gradlew
+          grep -q 'android.permission.RECORD_AUDIO' "$FILE" || \
+            sed -i '/<application/i\    <uses-permission android:name="android.permission.RECORD_AUDIO" />' "$FILE"
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
 
       - name: Build release APK
-        working-directory: app
         run: flutter build apk --release
 
       - name: Verify APK
+        shell: bash
         run: |
-          APK="app/build/app/outputs/flutter-apk/app-release.apk"
+          set -euo pipefail
+          APK="build/app/outputs/flutter-apk/app-release.apk"
 
-          if [ ! -s "$APK" ]; then
-            echo "::error::APK was not generated."
+          if [[ ! -s "$APK" ]]; then
+            echo "::error::APK file was not generated"
             exit 1
           fi
 
           ls -lh "$APK"
 
-      - name: Upload Desi AI APK
+      - name: Upload DESI AI APK
         uses: actions/upload-artifact@v4
         with:
-          name: Desi-AI-APK
-          path: app/build/app/outputs/flutter-apk/app-release.apk
+          name: DESI-AI-Android-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 14
