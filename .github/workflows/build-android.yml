@@ -1,0 +1,134 @@
+name: Build DESI AI Android APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+concurrency:
+  group: desi-ai-apk-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  FLUTTER_VERSION: "3.50.2"
+  PROJECT_NAME: "desi_ai"
+  APP_ORG: "com.desiai"
+jobs:
+  build:
+    name: Build DESI AI APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+      - name: Check source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f pubspec.yaml ]]; then
+            echo "::error::pubspec.yaml not found in the repo root. Upload the Flutter project files (lib/, pubspec.yaml), not just the zip."
+            ls -la
+            exit 1
+          fi
+          if [[ ! -f lib/main.dart ]]; then
+            echo "::error::lib/main.dart not found."
+            exit 1
+          fi
+          echo "Source OK. Files:"; ls -1
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Generate Android platform (only if missing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter config --no-analytics >/dev/null 2>&1 || true
+          dart --disable-analytics >/dev/null 2>&1 || true
+          if [[ -d android ]]; then
+            echo "android/ already present - not regenerating."
+            exit 0
+          fi
+
+          # flutter create derives the package name from the folder name, and a
+          # repo called e.g. "Desigramhi" is not a valid Dart package name.
+          # --project-name fixes that. pubspec.yaml is restored afterwards so
+          # the generated file never replaces yours.
+          cp pubspec.yaml /tmp/pubspec.bak
+          flutter create --platforms=android --org "$APP_ORG" --project-name "$PROJECT_NAME" .
+          cp /tmp/pubspec.bak pubspec.yaml
+
+          test -f android/app/src/main/AndroidManifest.xml || {
+            echo "::error::flutter create did not produce android/app/src/main/AndroidManifest.xml"
+            exit 1
+          }
+      - name: Add microphone permission
+        shell: bash
+        run: |
+          set -euo pipefail
+          M=android/app/src/main/AndroidManifest.xml
+          if grep -q 'android.permission.RECORD_AUDIO' "$M"; then
+            echo "RECORD_AUDIO already declared."
+          else
+            sed -i '/<manifest/a\    <uses-permission android:name="android.permission.RECORD_AUDIO" />' "$M"
+            echo "Added RECORD_AUDIO."
+          fi
+          grep -n 'uses-permission' "$M"
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          n=1
+          until flutter pub get; do
+            if (( n >= 3 )); then
+              echo "::error::flutter pub get failed after 3 attempts."
+              exit 1
+            fi
+            echo "::warning::pub get failed (attempt $n), retrying in 15s"
+            sleep 15
+            n=$(( n + 1 ))
+          done
+      - name: Analyze (report only, never fails the build)
+        shell: bash
+        run: flutter analyze || true
+      - name: Build release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          build() {
+            flutter build apk --release --target lib/main.dart \
+              --dart-define=APPWRITE_ENDPOINT=https://sgp.cloud.appwrite.io/v1 \
+              --dart-define=APPWRITE_PROJECT_ID=desi-ai \
+              --dart-define=APPWRITE_FUNCTION_ID=desi-ai-proxy
+          }
+          if build; then
+            echo "Build succeeded."
+            exit 0
+          fi
+          echo "::warning::First attempt failed. flutter clean + retry once."
+          flutter clean || true
+          flutter pub get || true
+          build
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          [[ -f "$APK" ]] || { echo "::error::$APK missing"; find build -name '*.apk' 2>/dev/null | head; exit 1; }
+          ls -lh "$APK"
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESI-AI-Android-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
