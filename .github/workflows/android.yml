@@ -1,0 +1,94 @@
+name: Build Desi AI APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Find the source (zip or repo files)
+        run: |
+          set -e
+          if [ -f pubspec.yaml ]; then
+            echo "Using the project files already in the repo root"
+            echo "SRC_DIR=." >> "$GITHUB_ENV"
+          else
+            ZIP=$(find . -maxdepth 1 -type f -name 'DESI_AI_[0-9]*.zip' -printf '%f\n' | sort -V | tail -n1)
+            if [ -z "$ZIP" ]; then ZIP=$(find . -maxdepth 1 -type f -name '*Flutter_Source*.zip' -printf '%f\n' | sort | head -n1); fi
+            if [ -z "$ZIP" ]; then echo "No DESI_AI source zip found in the repo root"; exit 1; fi
+            echo "Using zip: $ZIP"
+            mkdir -p src
+            unzip -q "$ZIP" -d src
+            ROOT=$(dirname "$(find src -maxdepth 4 -name pubspec.yaml -print -quit)")
+            echo "SRC_DIR=$ROOT" >> "$GITHUB_ENV"
+          fi
+          echo "Source directory: $SRC_DIR"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Prepare Android project
+        run: |
+          set -e
+          cd "$SRC_DIR"
+          if [ ! -d android ]; then
+            flutter create --platforms=android --org com.tinkurathour .
+          fi
+          rm -f test/widget_test.dart
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q RECORD_AUDIO "$MANIFEST"; then
+            sed -i 's|<application|    <uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.RECORD_AUDIO"/>\n    <application|' "$MANIFEST"
+          fi
+          grep -n "uses-permission" "$MANIFEST"
+
+      - name: Patch Android (desugaring) and icons
+        run: |
+          cd "$SRC_DIR"
+          python3 -m pip install --quiet --disable-pip-version-check pillow
+          python3 tool/make_icons.py
+          python3 tool/patch_android.py
+
+      - name: Dependencies, analyze and tests
+        run: |
+          cd "$SRC_DIR"
+          flutter pub get
+          flutter analyze
+          flutter test --reporter expanded
+
+      - name: Backend tests
+        run: |
+          cd "$SRC_DIR/functions/ai-proxy"
+          npm install
+          npm test
+
+      - name: Security check
+        run: python3 "$SRC_DIR/tool/check_no_secrets.py"
+
+      - name: Build release APK
+        run: |
+          cd "$SRC_DIR"
+          flutter build apk --release \
+            --dart-define=APPWRITE_ENDPOINT="${{ vars.APPWRITE_ENDPOINT || 'https://sgp.cloud.appwrite.io/v1' }}" \
+            --dart-define=APPWRITE_PROJECT_ID="${{ vars.APPWRITE_PROJECT_ID || 'desi-ai' }}" \
+            --dart-define=AI_FUNCTION_ID="${{ vars.AI_FUNCTION_ID || 'desi-ai-proxy' }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DESI-APK
+          path: ${{ env.SRC_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
