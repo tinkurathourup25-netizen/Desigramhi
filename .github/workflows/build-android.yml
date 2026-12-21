@@ -1,0 +1,90 @@
+name: DESI AI - Full Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build DESI AI Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout DESI AI Source
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Accept Android Licenses
+        run: yes | flutter doctor --android-licenses || true
+
+      - name: Locate Flutter App
+        shell: bash
+        run: |
+          set -e
+          FILE=$(find . -name pubspec.yaml \
+            -not -path '*/.dart_tool/*' \
+            -not -path '*/build/*' | head -n 1)
+
+          if [ -z "$FILE" ]; then
+            echo "ERROR: pubspec.yaml not found"
+            exit 1
+          fi
+
+          APP_DIR=$(dirname "$FILE")
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "Flutter app found: $APP_DIR"
+
+      - name: Install Dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter pub get
+
+      - name: Analyze App Code
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter analyze lib
+
+      - name: Run Existing App Tests
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+        run: |
+          if [ -d test ] && find test -name '*_test.dart' | grep -q .; then
+            flutter test
+          else
+            echo "No Dart tests found. Continuing with APK build."
+          fi
+
+      - name: Build Full Release APK
+        working-directory: ${{ env.APP_DIR }}
+        run: flutter build apk --release
+
+      - name: Verify Release APK
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          echo "RELEASE APK CREATED SUCCESSFULLY"
+          ls -lh "$APK"
+
+      - name: Upload Full Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESI-AI-FULL-RELEASE-APK
+          path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
