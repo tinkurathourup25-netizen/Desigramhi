@@ -1,0 +1,119 @@
+name: DESI AI Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desi-ai-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: DESI AI Release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Download repository archive (no Git checkout)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/repository"
+          curl --fail --location --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/zipball/${GITHUB_SHA}" \
+            -o "$RUNNER_TEMP/repository.zip"
+          unzip -q "$RUNNER_TEMP/repository.zip" -d "$RUNNER_TEMP/repository"
+
+      - name: Extract DESI AI Flutter source
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ROOT="$RUNNER_TEMP/repository"
+          PROJECT="$(find "$ROOT" -type f -name pubspec.yaml -print -quit || true)"
+
+          if [ -z "$PROJECT" ]; then
+            SOURCE_ZIP="$(find "$ROOT" -type f -iname 'DESI_AI*.zip' -print -quit || true)"
+            if [ -z "$SOURCE_ZIP" ]; then
+              echo "::error::DESI AI source ZIP nahi mila."
+              find "$ROOT" -maxdepth 3 -type f
+              exit 1
+            fi
+
+            mkdir -p "$RUNNER_TEMP/flutter-source"
+            unzip -q "$SOURCE_ZIP" -d "$RUNNER_TEMP/flutter-source"
+            PROJECT="$(find "$RUNNER_TEMP/flutter-source" -type f -name pubspec.yaml -print -quit || true)"
+          fi
+
+          if [ -z "$PROJECT" ]; then
+            echo "::error::Source ZIP ke andar pubspec.yaml nahi mila."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$(realpath "$PROJECT")")"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Flutter project found: $PROJECT_DIR"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Check Android project files
+        working-directory: ${{ steps.source.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s pubspec.yaml
+          test -d android
+          test -s android/gradlew
+          test -d android/app
+          chmod +x android/gradlew
+          java -version
+          flutter --version
+
+      - name: Install dependencies
+        working-directory: ${{ steps.source.outputs.dir }}
+        run: flutter pub get
+
+      - name: Analyze Flutter code
+        working-directory: ${{ steps.source.outputs.dir }}
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        working-directory: ${{ steps.source.outputs.dir }}
+        run: flutter test
+
+      - name: Build release APK
+        working-directory: ${{ steps.source.outputs.dir }}
+        run: |
+          flutter build apk --release
+          test -s build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESI-AI-Release-APK
+          path: ${{ steps.source.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
