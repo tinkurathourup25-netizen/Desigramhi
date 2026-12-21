@@ -1,0 +1,296 @@
+name: Build Signed Desi AI APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Find and Validate Source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f pubspec.yaml ]; then
+            SRC_DIR="."
+          else
+            ZIP=$(find . -maxdepth 1 -type f \
+              -name 'DESI_AI_[0-9]*.zip' \
+              -printf '%f\n' | sort -V | tail -n1)
+
+            if [ -z "$ZIP" ]; then
+              ZIP=$(find . -maxdepth 1 -type f \
+                -name '*Flutter_Source*.zip' \
+                -printf '%f\n' | sort | head -n1)
+            fi
+
+            if [ -z "$ZIP" ]; then
+              echo "ERROR: Source ZIP missing"
+              exit 1
+            fi
+
+            mkdir -p src
+            unzip -q "$ZIP" -d src
+
+            PUBSPEC=$(find src -maxdepth 6 \
+              -name pubspec.yaml -print -quit)
+
+            if [ -z "$PUBSPEC" ]; then
+              echo "ERROR: pubspec.yaml missing"
+              exit 1
+            fi
+
+            SRC_DIR=$(dirname "$PUBSPEC")
+          fi
+
+          echo "SRC_DIR=$SRC_DIR" >> "$GITHUB_ENV"
+
+          for FILE in \
+            pubspec.yaml \
+            tool/make_icons.py \
+            tool/patch_android.py \
+            tool/check_no_secrets.py \
+            functions/ai-proxy/package.json
+          do
+            test -f "$SRC_DIR/$FILE" || {
+              echo "Missing: $FILE"
+              exit 1
+            }
+          done
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Flutter Doctor
+        run: flutter doctor -v || true
+
+      - name: Prepare Android Project
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SRC_DIR"
+
+          if [ ! -d android ]; then
+            flutter create --platforms=android \
+              --org com.tinkurathour .
+          fi
+
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+
+          python3 - "$MANIFEST" <<'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          s = p.read_text()
+
+          for permission in [
+              'android.permission.INTERNET',
+              'android.permission.RECORD_AUDIO'
+          ]:
+              if permission not in s:
+                  s = s.replace(
+                      '<application',
+                      f'    <uses-permission android:name="{permission}"/>\n    <application',
+                      1
+                  )
+
+          p.write_text(s)
+          PY
+
+      - name: Install Icon Dependencies
+        run: python3 -m pip install --quiet pillow
+
+      - name: Patch Android and Icons
+        run: |
+          cd "$SRC_DIR"
+          python3 tool/make_icons.py
+          python3 tool/patch_android.py
+
+      - name: Install Flutter Dependencies
+        run: |
+          cd "$SRC_DIR"
+          flutter pub get
+
+      - name: Configure Release Signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "$SRC_DIR"
+
+          for NAME in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!NAME:-}" ]; then
+              echo "ERROR: Missing GitHub Secret: $NAME"
+              exit 1
+            fi
+          done
+
+          echo "$KEYSTORE_BASE64" | base64 --decode \
+            > android/app/desi-ai-release.jks
+
+          test -s android/app/desi-ai-release.jks
+
+          cat > android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=desi-ai-release.jks
+          EOF
+
+          chmod 600 android/key.properties
+          chmod 600 android/app/desi-ai-release.jks
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("android/app/build.gradle.kts")
+          s = p.read_text()
+
+          if "signingConfigs" in s:
+              raise SystemExit(
+                  "Signing configuration already exists; inspect before patching"
+              )
+
+          signing = '''
+          import java.util.Properties
+          import java.io.FileInputStream
+
+          val signingProps = Properties()
+          val signingFile = rootProject.file("key.properties")
+          signingProps.load(FileInputStream(signingFile))
+
+          android {
+              signingConfigs {
+                  create("release") {
+                      storeFile = file(signingProps["storeFile"] as String)
+                      storePassword = signingProps["storePassword"] as String
+                      keyAlias = signingProps["keyAlias"] as String
+                      keyPassword = signingProps["keyPassword"] as String
+                  }
+              }
+          '''
+
+          if "android {" not in s:
+              raise SystemExit("android block not found")
+
+          s = s.replace("android {", signing, 1)
+
+          release_config = '''
+              release {
+                  signingConfig = signingConfigs.getByName("release")
+              }
+          '''
+
+          if "buildTypes {" not in s:
+              raise SystemExit("buildTypes block not found")
+
+          s = s.replace(
+              "buildTypes {",
+              "buildTypes {\n" + release_config,
+              1
+          )
+
+          p.write_text(s)
+          PY
+
+          echo "Release signing configured."
+
+      - name: Backend Tests
+        run: |
+          cd "$SRC_DIR/functions/ai-proxy"
+          npm install
+          npm test
+
+      - name: Security Check
+        run: |
+          python3 "$SRC_DIR/tool/check_no_secrets.py"
+
+      - name: Flutter Analyze
+        run: |
+          cd "$SRC_DIR"
+          flutter analyze
+
+      - name: Flutter Tests
+        run: |
+          cd "$SRC_DIR"
+          flutter test --reporter expanded
+
+      - name: Build Signed Release APK
+        run: |
+          cd "$SRC_DIR"
+          flutter build apk --release \
+            --dart-define=APPWRITE_ENDPOINT="${{ vars.APPWRITE_ENDPOINT || 'https://sgp.cloud.appwrite.io/v1' }}" \
+            --dart-define=APPWRITE_PROJECT_ID="${{ vars.APPWRITE_PROJECT_ID || 'desi-ai' }}" \
+            --dart-define=AI_FUNCTION_ID="${{ vars.AI_FUNCTION_ID || 'desi-ai-proxy' }}"
+
+      - name: Verify APK Signature
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="$SRC_DIR/build/app/outputs/flutter-apk/app-release.apk"
+
+          test -s "$APK"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
+            -name apksigner -type f | sort -V | tail -n1)
+
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found"
+            exit 1
+          fi
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+
+          echo "APK signature verified."
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Remove Signing Secrets
+        if: always()
+        run: |
+          rm -f "$SRC_DIR/android/key.properties"
+          rm -f "$SRC_DIR/android/app/desi-ai-release.jks"
+
+      - name: Upload Signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESI-AI-SIGNED-APK
+          path: ${{ env.SRC_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
